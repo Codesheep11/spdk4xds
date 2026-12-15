@@ -547,12 +547,16 @@ ut_detach_ctrlr(struct spdk_nvme_ctrlr *ctrlr)
 	free(ctrlr);
 }
 
+static int g_ut_merge_submit_rc;
+
 static int
 ut_submit_nvme_request(struct spdk_nvme_ns *ns, struct spdk_nvme_qpair *qpair,
 		       uint16_t opc, spdk_nvme_cmd_cb cb_fn, void *cb_arg)
 {
 	struct ut_nvme_req *req;
 
+	if (cb_fn == xds_merge_done && g_ut_merge_submit_rc)
+		return g_ut_merge_submit_rc;
 	req = calloc(1, sizeof(*req));
 	if (req == NULL) {
 		return -ENOMEM;
@@ -2457,6 +2461,199 @@ ut_test_submit_admin_cmd(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_i
 }
 
 static void
+ut_test_xds_coalesce(struct spdk_io_channel *ch, struct nvme_bdev *nbdev)
+{
+	struct nvme_bdev_channel *c = spdk_io_channel_get_ctx(ch);
+	struct spdk_bdev_io *a = ut_alloc_bdev_io(SPDK_BDEV_IO_TYPE_READ, nbdev, ch);
+	struct spdk_bdev_io *b = ut_alloc_bdev_io(SPDK_BDEV_IO_TYPE_READ, nbdev, ch);
+	struct nvme_bdev_io *ba = (void *)a->driver_ctx, *bb = (void *)b->driver_ctx;
+	struct spdk_nvme_qpair *qpair;
+	uint32_t blocklen = nbdev->disk.blocklen;
+	uint32_t boundary = nbdev->disk.optimal_io_boundary;
+	bool split = nbdev->disk.split_on_optimal_io_boundary;
+	void *address;
+	uint32_t length;
+
+	MOCK_SET(spdk_nvme_ns_get_max_io_xfer_size, 32768);
+	MOCK_SET(spdk_nvme_ctrlr_get_max_sges, 128);
+	nbdev->disk.blocklen = 512;
+	nbdev->disk.split_on_optimal_io_boundary = false;
+	setenv("XDS_LBA_COALESCE", "1", 1);
+	xds_nvme_coalesce_init(c);
+	unsetenv("XDS_LBA_COALESCE");
+	SPDK_CU_ASSERT_FATAL(c->xds_coalescer != NULL);
+	ut_bdev_io_set_buf(a);
+	ut_bdev_io_set_buf(b);
+	a->iov.iov_base = (void *)0x100000;
+	b->iov.iov_base = (void *)0x900000; /* non-adjacent HBM, adjacent SSD */
+	a->u.bdev.offset_blocks = 0;
+	b->u.bdev.offset_blocks = 8;
+	a->u.bdev.num_blocks = b->u.bdev.num_blocks = 8;
+	for (unsigned write = 0; write < 2; write++) {
+		a->type = b->type = write ? SPDK_BDEV_IO_TYPE_WRITE : SPDK_BDEV_IO_TYPE_READ;
+		bdev_nvme_submit_request_initial(ch, a);
+		bdev_nvme_submit_request_initial(ch, b);
+		SPDK_CU_ASSERT_FATAL(c->xds_coalescer->pending != NULL);
+		struct xds_nvme_merge *m = c->xds_coalescer->pending;
+		CU_ASSERT(m->count == 2 && m->lba == 0 && m->blocks == 16);
+		xds_merge_reset_sgl(m, 2048);
+		CU_ASSERT(xds_merge_next_sge(m, &address, &length) == 0);
+		CU_ASSERT(address == (void *)0x100800 && length == 2048);
+		CU_ASSERT(xds_merge_next_sge(m, &address, &length) == 0);
+		CU_ASSERT(address == (void *)0x900000 && length == 4096);
+		CU_ASSERT(xds_merge_next_sge(m, &address, &length) == -EINVAL);
+		qpair = ba->io_path->qpair->qpair;
+		CU_ASSERT(qpair->num_outstanding_reqs == 0);
+		xds_nvme_coalesce_flush(c);
+		CU_ASSERT(qpair->num_outstanding_reqs == 1);
+		CU_ASSERT(ba->xds_merge == m && bb->xds_merge == m);
+		CU_ASSERT(spdk_nvme_qpair_process_completions(qpair, 0) == 1);
+		CU_ASSERT(a->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
+		CU_ASSERT(b->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
+		CU_ASSERT(!ba->xds_merge && !bb->xds_merge);
+	}
+	/* Walk borrowed arrays within a member, across members and from an offset. */
+	struct iovec av[]={{(void *)0x100000,2048},{(void *)0x200000,2048}};
+	struct iovec bv[]={{(void *)0x900000,2048},{(void *)0xa00000,2048}};
+	a->u.bdev.iovs=av; a->u.bdev.iovcnt=2;
+	b->u.bdev.iovs=bv; b->u.bdev.iovcnt=2;
+	bdev_nvme_submit_request_initial(ch,a);
+	bdev_nvme_submit_request_initial(ch,b);
+	struct xds_nvme_merge *view=c->xds_coalescer->pending;
+	SPDK_CU_ASSERT_FATAL(view != NULL);
+	CU_ASSERT(view->views[0].iovs==av && view->views[1].iovs==bv);
+	xds_merge_reset_sgl(view,1024);
+	CU_ASSERT(xds_merge_next_sge(view,&address,&length)==0 && address==(void *)0x100400 && length==1024);
+	CU_ASSERT(xds_merge_next_sge(view,&address,&length)==0 && address==(void *)0x200000 && length==2048);
+	CU_ASSERT(xds_merge_next_sge(view,&address,&length)==0 && address==(void *)0x900000 && length==2048);
+	xds_merge_reset_sgl(view,4096+1024);
+	CU_ASSERT(xds_merge_next_sge(view,&address,&length)==0 && address==(void *)0x900400 && length==1024);
+	CU_ASSERT(xds_merge_next_sge(view,&address,&length)==0 && address==(void *)0xa00000 && length==2048);
+	CU_ASSERT(xds_merge_next_sge(view,&address,&length)==-EINVAL);
+	xds_nvme_coalesce_flush(c);
+	spdk_nvme_qpair_process_completions(qpair,0);
+	CU_ASSERT(av[0].iov_len==2048 && bv[1].iov_len==2048);
+	ut_bdev_io_set_buf(a); ut_bdev_io_set_buf(b);
+	/* A gap forces immediate singleton submission without waiting for a timer. */
+	a->type = b->type = SPDK_BDEV_IO_TYPE_READ;
+	b->u.bdev.offset_blocks = 16;
+	bdev_nvme_submit_request_initial(ch, a);
+	bdev_nvme_submit_request_initial(ch, b);
+	CU_ASSERT(qpair->num_outstanding_reqs == 1);
+	xds_nvme_coalesce_flush(c);
+	CU_ASSERT(qpair->num_outstanding_reqs == 2);
+	CU_ASSERT(spdk_nvme_qpair_process_completions(qpair, 0) == 2);
+	/* MDTS and segment limits prevent oversized merged commands. */
+	b->u.bdev.offset_blocks = 8;
+	MOCK_SET(spdk_nvme_ns_get_max_io_xfer_size, 4096);
+	bdev_nvme_submit_request_initial(ch, a);
+	bdev_nvme_submit_request_initial(ch, b);
+	xds_nvme_coalesce_flush(c);
+	CU_ASSERT(qpair->num_outstanding_reqs == 2);
+	spdk_nvme_qpair_process_completions(qpair, 0);
+	MOCK_SET(spdk_nvme_ns_get_max_io_xfer_size, 32768);
+	/* The policy cap flushes at its boundary without lowering device MDTS. */
+	c->xds_coalescer->max_bytes = 8192;
+	bdev_nvme_submit_request_initial(ch, a);
+	bdev_nvme_submit_request_initial(ch, b);
+	CU_ASSERT(c->xds_coalescer->pending == NULL);
+	CU_ASSERT(qpair->num_outstanding_reqs == 1);
+	spdk_nvme_qpair_process_completions(qpair, 0);
+	c->xds_coalescer->max_bytes = 4096;
+	bdev_nvme_submit_request_initial(ch, a);
+	bdev_nvme_submit_request_initial(ch, b);
+	CU_ASSERT(qpair->num_outstanding_reqs == 2);
+	spdk_nvme_qpair_process_completions(qpair, 0);
+	/* A request exceeding the policy cap retains the ordinary submit path. */
+	a->u.bdev.num_blocks = 16;
+	a->iov.iov_len = 8192;
+	bdev_nvme_submit_request_initial(ch, a);
+	CU_ASSERT(ba->xds_merge == NULL && qpair->num_outstanding_reqs == 1);
+	spdk_nvme_qpair_process_completions(qpair, 0);
+	a->u.bdev.num_blocks = 8;
+	a->iov.iov_len = 4096;
+	c->xds_coalescer->max_bytes = 0;
+	MOCK_SET(spdk_nvme_ctrlr_get_max_sges, 1);
+	bdev_nvme_submit_request_initial(ch, a);
+	bdev_nvme_submit_request_initial(ch, b);
+	xds_nvme_coalesce_flush(c);
+	CU_ASSERT(qpair->num_outstanding_reqs == 2);
+	spdk_nvme_qpair_process_completions(qpair, 0);
+	MOCK_SET(spdk_nvme_ctrlr_get_max_sges, 128);
+	/* PI/domain/flags do not enter the aggregate path. */
+	a->u.bdev.memory_domain = (void *)1;
+	CU_ASSERT(!xds_nvme_coalesce_queue(c, a));
+	a->u.bdev.memory_domain = NULL;
+	a->u.bdev.nvme_cdw12.raw = 1;
+	CU_ASSERT(!xds_nvme_coalesce_queue(c, a));
+	a->u.bdev.nvme_cdw12.raw = 0;
+	/* Submission backpressure returns both originals to the bdev retry layer. */
+	g_ut_merge_submit_rc = -ENOMEM;
+	bdev_nvme_submit_request_initial(ch, a);
+	bdev_nvme_submit_request_initial(ch, b);
+	xds_nvme_coalesce_flush(c);
+	CU_ASSERT(qpair->num_outstanding_reqs == 0);
+	CU_ASSERT(a->internal.status == SPDK_BDEV_IO_STATUS_NOMEM);
+	CU_ASSERT(b->internal.status == SPDK_BDEV_IO_STATUS_NOMEM);
+	CU_ASSERT(!ba->xds_merge && !bb->xds_merge);
+	g_ut_merge_submit_rc = 0;
+	struct xds_nvme_merge *saved_free = c->xds_coalescer->free;
+	c->xds_coalescer->free = NULL;
+	CU_ASSERT(!xds_nvme_coalesce_queue(c, a));
+	c->xds_coalescer->free = saved_free;
+	/* A shared command failure completes both originals with an error. */
+	bdev_nvme_submit_request_initial(ch, a);
+	bdev_nvme_submit_request_initial(ch, b);
+	xds_nvme_coalesce_flush(c);
+	struct ut_nvme_req *req = TAILQ_FIRST(&qpair->outstanding_reqs);
+	SPDK_CU_ASSERT_FATAL(req != NULL);
+	req->cpl.status.sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
+	req->cpl.status.dnr = 1;
+	spdk_nvme_qpair_process_completions(qpair, 0);
+	CU_ASSERT(a->internal.status != SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(b->internal.status != SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(!ba->xds_merge && !bb->xds_merge);
+	/* Abort a member using the aggregate command's callback identity. */
+	struct spdk_bdev_io *abort_io = ut_alloc_bdev_io(SPDK_BDEV_IO_TYPE_ABORT, nbdev, ch);
+	abort_io->u.abort.bio_to_abort = b;
+	bdev_nvme_submit_request_initial(ch, a);
+	bdev_nvme_submit_request_initial(ch, b);
+	bdev_nvme_submit_request_initial(ch, abort_io);
+	CU_ASSERT(qpair->num_outstanding_reqs == 1);
+	spdk_nvme_qpair_process_completions(qpair, 0);
+	spdk_nvme_ctrlr_process_admin_completions(qpair->ctrlr);
+	poll_thread_times(0, 1);
+	CU_ASSERT(abort_io->internal.status == SPDK_BDEV_IO_STATUS_SUCCESS);
+	CU_ASSERT(!ba->xds_merge && !bb->xds_merge);
+	unsigned free_count = 0;
+	for (struct xds_nvme_merge *m=c->xds_coalescer->free; m; m=m->next) free_count++;
+	CU_ASSERT(free_count == XDS_MERGE_POOL);
+	xds_nvme_coalesce_fini(c);
+	setenv("XDS_LBA_COALESCE", "1", 1);
+	setenv("XDS_LBA_COALESCE_MAX_BYTES", "8192", 1);
+	xds_nvme_coalesce_init(c);
+	SPDK_CU_ASSERT_FATAL(c->xds_coalescer != NULL);
+	CU_ASSERT(c->xds_coalescer->max_bytes == 8192);
+	xds_nvme_coalesce_fini(c);
+	const char *invalid_caps[] = {"-4096", "1", "4096x", "18446744073709551616"};
+	for (unsigned i = 0; i < SPDK_COUNTOF(invalid_caps); i++) {
+		setenv("XDS_LBA_COALESCE_MAX_BYTES", invalid_caps[i], 1);
+		xds_nvme_coalesce_init(c);
+		CU_ASSERT(c->xds_coalescer == NULL);
+	}
+	unsetenv("XDS_LBA_COALESCE");
+	unsetenv("XDS_LBA_COALESCE_MAX_BYTES");
+	nbdev->disk.blocklen = blocklen;
+	nbdev->disk.optimal_io_boundary = boundary;
+	nbdev->disk.split_on_optimal_io_boundary = split;
+	MOCK_SET(spdk_nvme_ns_get_max_io_xfer_size, 0);
+	MOCK_SET(spdk_nvme_ctrlr_get_max_sges, 0);
+	free(a);
+	free(b);
+	free(abort_io);
+}
+
+static void
 test_submit_nvme_cmd(void)
 {
 	struct spdk_nvme_transport_id trid = {};
@@ -2544,6 +2741,7 @@ test_submit_nvme_cmd(void)
 	xds_nvme_stage_profile_channel_fini(&stage_profile);
 	g_ut_bdev_submit_tsc = 0;
 
+	ut_test_xds_coalesce(ch, nbdev);
 	free(bdev_io);
 
 	spdk_put_io_channel(ch);

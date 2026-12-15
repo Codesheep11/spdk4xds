@@ -1734,26 +1734,16 @@ bdev_io_boundary_split_test(void)
 	iov[60].iov_base = (void *)0xFEED3E00000;
 	iov[60].iov_len = 352;
 
-	/* The 1st child IO must be from iov[0] to iov[31] split by the capacity
-	 * of child iovs,
-	 */
-	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 0, 126, 32);
+	/* A 64-entry child array reaches the first 128-block boundary in iov[33]. */
+	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 0, 128, 34);
 	expected_io->md_buf = md_buf;
-	for (i = 0; i < 32; i++) {
+	for (i = 0; i < 33; i++) {
 		ut_expected_io_set_iov(expected_io, i, iov[i].iov_base, iov[i].iov_len);
 	}
+	ut_expected_io_set_iov(expected_io, 33, iov[33].iov_base, 864);
 	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
 
-	/* The 2nd child IO must be from iov[32] to the first 864 bytes of iov[33]
-	 * split by the IO boundary requirement.
-	 */
-	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 126, 2, 2);
-	expected_io->md_buf = md_buf + 126 * 8;
-	ut_expected_io_set_iov(expected_io, 0, iov[32].iov_base, iov[32].iov_len);
-	ut_expected_io_set_iov(expected_io, 1, iov[33].iov_base, 864);
-	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
-
-	/* The 3rd child IO must be from the remaining 3232 bytes of iov[33] to
+	/* The 2nd child IO must be from the remaining 3232 bytes of iov[33] to
 	 * the first 864 bytes of iov[46] split by the IO boundary requirement.
 	 */
 	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 128, 128, 14);
@@ -1775,7 +1765,7 @@ bdev_io_boundary_split_test(void)
 	ut_expected_io_set_iov(expected_io, 13, iov[46].iov_base, 864);
 	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
 
-	/* The 4th child IO must be from the remaining 3232 bytes of iov[46] to the
+	/* The 3rd child IO must be from the remaining 3232 bytes of iov[46] to the
 	 * first 864 bytes of iov[52] split by the IO boundary requirement.
 	 */
 	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 256, 128, 7);
@@ -1790,8 +1780,8 @@ bdev_io_boundary_split_test(void)
 	ut_expected_io_set_iov(expected_io, 6, iov[52].iov_base, 864);
 	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
 
-	/* The 5th child IO must be from the remaining 3232 bytes of iov[52] to
-	 * the first 4096 bytes of iov[57] split by the IO boundary requirement.
+	/* The 4th child IO must be from the remaining 3232 bytes of iov[52] to
+	 * the first 4960 bytes of iov[57] split by the IO boundary requirement.
 	 */
 	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 384, 128, 6);
 	expected_io->md_buf = md_buf + 384 * 8;
@@ -1804,8 +1794,8 @@ bdev_io_boundary_split_test(void)
 	ut_expected_io_set_iov(expected_io, 5, iov[57].iov_base, 4960);
 	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
 
-	/* The 6th child IO must be from the remaining 7328 bytes of iov[57]
-	 * to the first 3936 bytes of iov[58] split by the capacity of child iovs.
+	/* The 5th child IO must be from the remaining 7328 bytes of iov[57]
+	 * to the first 3936 bytes of iov[59] split by the capacity of child iovs.
 	 */
 	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 512, 30, 3);
 	expected_io->md_buf = md_buf + 512 * 8;
@@ -1815,7 +1805,7 @@ bdev_io_boundary_split_test(void)
 	ut_expected_io_set_iov(expected_io, 2, iov[59].iov_base, 3936);
 	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
 
-	/* The 7th child IO is from the remaining 160 bytes of iov[59] and iov[60]. */
+	/* The 6th child IO is from the remaining 160 bytes of iov[59] and iov[60]. */
 	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 542, 1, 2);
 	expected_io->md_buf = md_buf + 542 * 8;
 	ut_expected_io_set_iov(expected_io, 0, (void *)((uintptr_t)iov[59].iov_base + 3936),
@@ -1826,10 +1816,6 @@ bdev_io_boundary_split_test(void)
 	rc = spdk_bdev_readv_blocks_with_md(desc, io_ch, iov, 61, md_buf,
 					    0, 543, io_done, NULL);
 	CU_ASSERT(rc == 0);
-	CU_ASSERT(g_io_done == false);
-
-	CU_ASSERT(g_bdev_ut_channel->outstanding_io_count == 1);
-	stub_complete_io(1);
 	CU_ASSERT(g_io_done == false);
 
 	CU_ASSERT(g_bdev_ut_channel->outstanding_io_count == 5);
@@ -1952,58 +1938,34 @@ bdev_io_boundary_split_test(void)
 
 	g_io_exp_status = SPDK_BDEV_IO_STATUS_SUCCESS;
 
-	/* for this test we will create the following conditions to hit the code path where
-	 * we are trying to send and IO following a split that has no iovs because we had to
-	 * trim them for alignment reasons.
-	 *
-	 * - 16K boundary, our IO will start at offset 0 with a length of 0x4200
-	 * - Our IOVs are 0x212 in size so that we run into the 16K boundary at child IOV
-	 *   position 30 and overshoot by 0x2e.
-	 * - That means we'll send the IO and loop back to pick up the remaining bytes at
-	 *   child IOV index 31. When we do, we find that we have to shorten index 31 by 0x2e
-	 *   which eliniates that vector so we just send the first split IO with 30 vectors
-	 *   and let the completion pick up the last 2 vectors.
+	/* The penultimate vector straddles the block boundary by 46 bytes.
+	 * Reusing that tail consumes the final slot. It cannot hold a block,
+	 * so the split must resume with the tail in a fresh child array.
 	 */
-	bdev->optimal_io_boundary = 32;
+	bdev->optimal_io_boundary = SPDK_BDEV_IO_NUM_CHILD_IOV;
 	bdev->split_on_optimal_io_boundary = true;
 	g_io_done = false;
-
-	/* Init all parent IOVs to 0x212 */
-	for (i = 0; i < SPDK_BDEV_IO_NUM_CHILD_IOV + 2; i++) {
+	for (i = 0; i < SPDK_BDEV_IO_NUM_CHILD_IOV; i++) {
 		iov[i].iov_base = (void *)((i + 1) * 0x10000);
-		iov[i].iov_len = 0x212;
+		iov[i].iov_len = 512;
 	}
+	iov[SPDK_BDEV_IO_NUM_CHILD_IOV - 2].iov_len = 1024 + 46;
+	iov[SPDK_BDEV_IO_NUM_CHILD_IOV - 1].iov_len = 512 - 46;
 
 	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 0, SPDK_BDEV_IO_NUM_CHILD_IOV,
 					   SPDK_BDEV_IO_NUM_CHILD_IOV - 1);
-	/* expect 0-29 to be 1:1 with the parent iov */
 	for (i = 0; i < SPDK_BDEV_IO_NUM_CHILD_IOV - 2; i++) {
 		ut_expected_io_set_iov(expected_io, i, iov[i].iov_base, iov[i].iov_len);
 	}
-
-	/* expect index 30 to be shortened to 0x1e4 (0x212 - 0x1e) because of the alignment
-	 * where 0x1e is the amount we overshot the 16K boundary
-	 */
-	ut_expected_io_set_iov(expected_io, SPDK_BDEV_IO_NUM_CHILD_IOV - 2,
-			       (void *)(iov[SPDK_BDEV_IO_NUM_CHILD_IOV - 2].iov_base), 0x1e4);
+	ut_expected_io_set_iov(expected_io, i, iov[i].iov_base, 1024);
 	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
 
-	/* 2nd child IO will have 2 remaining vectors, one to pick up from the one that was
-	 * shortened that take it to the next boundary and then a final one to get us to
-	 * 0x4200 bytes for the IO.
-	 */
-	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, SPDK_BDEV_IO_NUM_CHILD_IOV,
-					   1, 2);
-	/* position 30 picked up the remaining bytes to the next boundary */
-	ut_expected_io_set_iov(expected_io, 0,
-			       (void *)(iov[SPDK_BDEV_IO_NUM_CHILD_IOV - 2].iov_base + 0x1e4), 0x2e);
-
-	/* position 31 picked the the rest of the transfer to get us to 0x4200 */
-	ut_expected_io_set_iov(expected_io, 1,
-			       (void *)(iov[SPDK_BDEV_IO_NUM_CHILD_IOV - 1].iov_base), 0x1d2);
+	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, SPDK_BDEV_IO_NUM_CHILD_IOV, 1, 2);
+	ut_expected_io_set_iov(expected_io, 0, iov[i].iov_base + 1024, 46);
+	ut_expected_io_set_iov(expected_io, 1, iov[i + 1].iov_base, 512 - 46);
 	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
 
-	rc = spdk_bdev_readv_blocks(desc, io_ch, iov, SPDK_BDEV_IO_NUM_CHILD_IOV + 1, 0,
+	rc = spdk_bdev_readv_blocks(desc, io_ch, iov, SPDK_BDEV_IO_NUM_CHILD_IOV, 0,
 				    SPDK_BDEV_IO_NUM_CHILD_IOV + 1, io_done, NULL);
 	CU_ASSERT(rc == 0);
 	CU_ASSERT(g_io_done == false);
@@ -2017,6 +1979,54 @@ bdev_io_boundary_split_test(void)
 	CU_ASSERT(g_io_done == true);
 	CU_ASSERT(g_bdev_ut_channel->outstanding_io_count == 0);
 
+	spdk_put_io_channel(io_ch);
+	spdk_bdev_close(desc);
+	free_bdev(bdev);
+	ut_fini_bdev();
+}
+
+static void
+bdev_io_split_profile_test(void)
+{
+	struct spdk_bdev_opts opts = {};
+	struct spdk_bdev_desc *desc = NULL;
+	struct iovec iovs[SPDK_BDEV_IO_NUM_CHILD_IOV * 2];
+	spdk_bdev_get_opts(&opts, sizeof(opts));
+	opts.bdev_io_pool_size = 512;
+	opts.bdev_io_cache_size = 64;
+	ut_init_bdev(&opts);
+	struct spdk_bdev *bdev = allocate_bdev("profile");
+	bdev->max_num_segments = SPDK_BDEV_IO_NUM_CHILD_IOV;
+	SPDK_CU_ASSERT_FATAL(spdk_bdev_open_ext("profile", true, bdev_ut_event_cb, NULL, &desc) == 0);
+	struct spdk_io_channel *io_ch = spdk_bdev_get_io_channel(desc);
+	SPDK_CU_ASSERT_FATAL(io_ch != NULL);
+	struct spdk_bdev_channel *ch = spdk_io_channel_get_ctx(io_ch);
+	for (unsigned j = 0; j < 2; j++) {
+		struct ut_expected_io *io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ,
+			j * SPDK_BDEV_IO_NUM_CHILD_IOV, SPDK_BDEV_IO_NUM_CHILD_IOV, SPDK_BDEV_IO_NUM_CHILD_IOV);
+		for (unsigned i = 0; i < SPDK_BDEV_IO_NUM_CHILD_IOV; i++) {
+			unsigned at = j * SPDK_BDEV_IO_NUM_CHILD_IOV + i;
+			iovs[at] = (struct iovec){(void *)(uintptr_t)((at + 1) * 65536), 512};
+			ut_expected_io_set_iov(io, i, iovs[at].iov_base, 512);
+		}
+		TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, io, link);
+	}
+	g_xds_split_profile = true;
+	g_io_done = false;
+	CU_ASSERT(spdk_bdev_readv_blocks(desc, io_ch, iovs, SPDK_COUNTOF(iovs), 0,
+		SPDK_COUNTOF(iovs), io_done, NULL) == 0);
+	CU_ASSERT(ch->xds_split.parents == 1 && ch->xds_split.waves == 1);
+	CU_ASSERT(ch->xds_split.first_wave_bytes == SPDK_BDEV_IO_NUM_CHILD_IOV * 512);
+	CU_ASSERT(g_bdev_ut_channel->outstanding_io_count == 1);
+	stub_complete_io(1);
+	CU_ASSERT(!g_io_done && ch->xds_split.waves == 2);
+	CU_ASSERT(ch->xds_split.resume_barriers == 1);
+	stub_complete_io(1);
+	CU_ASSERT(g_io_done && g_bdev_ut_channel->outstanding_io_count == 0);
+	CU_ASSERT(ch->xds_split.parents == 1 && ch->xds_split.children == 2);
+	CU_ASSERT(ch->xds_split.wave_bytes == SPDK_COUNTOF(iovs) * 512);
+	CU_ASSERT(ch->xds_split.child_iovs == SPDK_COUNTOF(iovs));
+	g_xds_split_profile = false;
 	spdk_put_io_channel(io_ch);
 	spdk_bdev_close(desc);
 	free_bdev(bdev);
@@ -2379,21 +2389,20 @@ bdev_io_max_size_and_segment_split_test(void)
 	bdev->max_num_segments = 3;
 	g_io_done = false;
 
-	for (i = 0; i < SPDK_BDEV_IO_NUM_CHILD_IOV - 2; i++) {
+	for (i = 0; i < 30; i++) {
 		iov[i].iov_base = (void *)((i + 1) * 0x10000);
 		iov[i].iov_len = 512 + 256;
 	}
 
-	for (i = SPDK_BDEV_IO_NUM_CHILD_IOV - 2; i < SPDK_BDEV_IO_NUM_CHILD_IOV + 2; i++) {
+	for (i = 30; i < 34; i++) {
 		iov[i].iov_base = (void *)((i + 1) * 0x10000);
 		iov[i].iov_len = 512 + 128;
 	}
 
-	/* Child IOs use 9 entries per for() round and 3 * 9 = 27 child iov entries.
-	 * Consume 4 parent IO iov entries per for() round and 6 block size.
-	 * Generate 9 child IOs.
+	/* Seven groups of four parent segments consume 63 child slots.
+	 * The last slot can hold only one block of the next segment.
 	 */
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < 7; i++) {
 		uint32_t j = i * 4;
 		expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, i * 6, 2, 3);
 		ut_expected_io_set_iov(expected_io, 0, iov[j].iov_base, 640);
@@ -2418,65 +2427,13 @@ bdev_io_max_size_and_segment_split_test(void)
 		TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
 	}
 
-	/* Child iov position at 27, the 10th child IO
-	 * iov entry index is 3 * 4 and offset is 3 * 6
-	 */
-	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 18, 2, 3);
-	ut_expected_io_set_iov(expected_io, 0, iov[12].iov_base, 640);
-	ut_expected_io_set_iov(expected_io, 1, iov[12].iov_base + 640, 128);
-	ut_expected_io_set_iov(expected_io, 2, iov[13].iov_base, 256);
-	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
-
-	/* Child iov position at 30, the 11th child IO */
-	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 20, 2, 2);
-	ut_expected_io_set_iov(expected_io, 0, iov[13].iov_base + 256, 512);
-	ut_expected_io_set_iov(expected_io, 1, iov[14].iov_base, 512);
-	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
-
-	/* The 2nd split round and iovpos is 0, the 12th child IO */
-	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 22, 2, 3);
-	ut_expected_io_set_iov(expected_io, 0, iov[14].iov_base + 512, 256);
-	ut_expected_io_set_iov(expected_io, 1, iov[15].iov_base, 640);
-	ut_expected_io_set_iov(expected_io, 2, iov[15].iov_base + 640, 128);
-	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
-
-	/* Consume 9 child IOs and 27 child iov entries.
-	 * Consume 4 parent IO iov entries per for() round and 6 block size.
-	 * Parent IO iov index start from 16 and block offset start from 24
-	 */
-	for (i = 0; i < 3; i++) {
-		uint32_t j = i * 4 + 16;
-		uint32_t offset = i * 6 + 24;
-		expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, offset, 2, 3);
-		ut_expected_io_set_iov(expected_io, 0, iov[j].iov_base, 640);
-		ut_expected_io_set_iov(expected_io, 1, iov[j].iov_base + 640, 128);
-		ut_expected_io_set_iov(expected_io, 2, iov[j + 1].iov_base, 256);
-		TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
-
-		/* Child io must be a multiple of blocklen
-		 * iov[j + 2] must be split. If the third entry is also added,
-		 * the multiple of blocklen cannot be guaranteed. But it still
-		 * occupies one iov entry of the parent child iov.
-		 */
-		expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, offset + 2, 2, 2);
-		ut_expected_io_set_iov(expected_io, 0, iov[j + 1].iov_base + 256, 512);
-		ut_expected_io_set_iov(expected_io, 1, iov[j + 2].iov_base, 512);
-		TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
-
-		expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, offset + 4, 2, 3);
-		ut_expected_io_set_iov(expected_io, 0, iov[j + 2].iov_base + 512, 256);
-		ut_expected_io_set_iov(expected_io, 1, iov[j + 3].iov_base, 640);
-		ut_expected_io_set_iov(expected_io, 2, iov[j + 3].iov_base + 640, 128);
-		TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
-	}
-
-	/* The 22th child IO, child iov position at 30 */
+	/* The 22nd child IO uses slot 63. */
 	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 42, 1, 1);
 	ut_expected_io_set_iov(expected_io, 0, iov[28].iov_base, 512);
 	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
 
-	/* The third round */
-	/* Here is the 23nd child IO and child iovpos is 0 */
+	/* The second round */
+	/* Here is the 23rd child IO and child iovpos is 0 */
 	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_READ, 43, 2, 3);
 	ut_expected_io_set_iov(expected_io, 0, iov[28].iov_base + 512, 256);
 	ut_expected_io_set_iov(expected_io, 1, iov[29].iov_base, 640);
@@ -2496,22 +2453,13 @@ bdev_io_max_size_and_segment_split_test(void)
 	ut_expected_io_set_iov(expected_io, 1, iov[33].iov_base, 640);
 	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
 
-	rc = spdk_bdev_readv_blocks(desc, io_ch, iov, SPDK_BDEV_IO_NUM_CHILD_IOV + 2, 0,
+	rc = spdk_bdev_readv_blocks(desc, io_ch, iov, 34, 0,
 				    50, io_done, NULL);
 	CU_ASSERT(rc == 0);
 	CU_ASSERT(g_io_done == false);
 
-	/* Parent IO supports up to 32 child iovs, so it is calculated that
-	 * a maximum of 11 IOs can be split at a time, and the
-	 * splitting will continue after the first batch is over.
-	 */
-	CU_ASSERT(g_bdev_ut_channel->outstanding_io_count == 11);
-	stub_complete_io(11);
-	CU_ASSERT(g_io_done == false);
-
-	/* The 2nd round */
-	CU_ASSERT(g_bdev_ut_channel->outstanding_io_count == 11);
-	stub_complete_io(11);
+	CU_ASSERT(g_bdev_ut_channel->outstanding_io_count == 22);
+	stub_complete_io(22);
 	CU_ASSERT(g_io_done == false);
 
 	/* The last round */
@@ -2897,73 +2845,31 @@ bdev_io_mix_split_test(void)
 	bdev->max_num_segments = SPDK_BDEV_IO_NUM_CHILD_IOV;
 	g_io_done = false;
 
-	for (i = 0; i < 20; i++) {
+	/* Each 16-block child needs eight vectors. Fill the array, then
+	 * require exactly one more child to exercise the next round.
+	 */
+	const unsigned first_wave = SPDK_BDEV_IO_NUM_CHILD_IOV / 8;
+	const unsigned parents = (first_wave + 1) * 4;
+
+	for (i = 0; i < parents; i++) {
 		iov[i].iov_base = (void *)((i + 1) * 0x10000);
 		iov[i].iov_len = 512 * 4;
 	}
-
-	/* IO crossing the IO boundary requires split.
-	 * 80 block length can split 5 child IOs base on offset and IO boundary.
-	 * Each iov entry needs to be split to 2 entries because of max_segment_size
-	 * Total 5 child IOs.
-	 */
-
-	/* 4 iov entries are in an IO boundary and each iov entry splits to 2.
-	 * So each child IO occupies 8 child iov entries.
-	 */
-	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_WRITE, 0, 16, 8);
-	for (i = 0; i < 4; i++) {
-		int iovcnt = i * 2;
-		ut_expected_io_set_iov(expected_io, iovcnt, iov[i].iov_base, 512 * 3);
-		ut_expected_io_set_iov(expected_io, iovcnt + 1, iov[i].iov_base + 512 * 3, 512);
+	for (i = 0; i <= first_wave; i++) {
+		expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_WRITE, i * 16, 16, 8);
+		for (unsigned j = 0; j < 4; j++) {
+			void *base = iov[i * 4 + j].iov_base;
+			ut_expected_io_set_iov(expected_io, j * 2, base, 512 * 3);
+			ut_expected_io_set_iov(expected_io, j * 2 + 1, base + 512 * 3, 512);
+		}
+		TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
 	}
-	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
 
-	/* 2nd child IO and total 16 child iov entries of parent IO */
-	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_WRITE, 16, 16, 8);
-	for (i = 4; i < 8; i++) {
-		int iovcnt = (i - 4) * 2;
-		ut_expected_io_set_iov(expected_io, iovcnt, iov[i].iov_base, 512 * 3);
-		ut_expected_io_set_iov(expected_io, iovcnt + 1, iov[i].iov_base + 512 * 3, 512);
-	}
-	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
-
-	/* 3rd child IO and total 24 child iov entries of parent IO */
-	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_WRITE, 32, 16, 8);
-	for (i = 8; i < 12; i++) {
-		int iovcnt = (i - 8) * 2;
-		ut_expected_io_set_iov(expected_io, iovcnt, iov[i].iov_base, 512 * 3);
-		ut_expected_io_set_iov(expected_io, iovcnt + 1, iov[i].iov_base + 512 * 3, 512);
-	}
-	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
-
-	/* 4th child IO and total 32 child iov entries of parent IO */
-	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_WRITE, 48, 16, 8);
-	for (i = 12; i < 16; i++) {
-		int iovcnt = (i - 12) * 2;
-		ut_expected_io_set_iov(expected_io, iovcnt, iov[i].iov_base, 512 * 3);
-		ut_expected_io_set_iov(expected_io, iovcnt + 1, iov[i].iov_base + 512 * 3, 512);
-	}
-	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
-
-	/* 5th child IO and because of the child iov entry it should be split
-	 * in next round.
-	 */
-	expected_io = ut_alloc_expected_io(SPDK_BDEV_IO_TYPE_WRITE, 64, 16, 8);
-	for (i = 16; i < 20; i++) {
-		int iovcnt = (i - 16) * 2;
-		ut_expected_io_set_iov(expected_io, iovcnt, iov[i].iov_base, 512 * 3);
-		ut_expected_io_set_iov(expected_io, iovcnt + 1, iov[i].iov_base + 512 * 3, 512);
-	}
-	TAILQ_INSERT_TAIL(&g_bdev_ut_channel->expected_io, expected_io, link);
-
-	rc = spdk_bdev_writev_blocks(desc, io_ch, iov, 20, 0, 80, io_done, NULL);
+	rc = spdk_bdev_writev_blocks(desc, io_ch, iov, parents, 0, parents * 4, io_done, NULL);
 	CU_ASSERT(rc == 0);
 	CU_ASSERT(g_io_done == false);
-
-	/* First split round */
-	CU_ASSERT(g_bdev_ut_channel->outstanding_io_count == 4);
-	stub_complete_io(4);
+	CU_ASSERT(g_bdev_ut_channel->outstanding_io_count == first_wave);
+	stub_complete_io(first_wave);
 	CU_ASSERT(g_io_done == false);
 
 	/* Second split round */
@@ -7859,6 +7765,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, bdev_io_wait_test);
 	CU_ADD_TEST(suite, bdev_io_spans_split_test);
 	CU_ADD_TEST(suite, bdev_io_boundary_split_test);
+	CU_ADD_TEST(suite, bdev_io_split_profile_test);
 	CU_ADD_TEST(suite, bdev_io_max_size_and_segment_split_test);
 	CU_ADD_TEST(suite, bdev_io_mix_split_test);
 	CU_ADD_TEST(suite, bdev_io_split_with_io_wait);

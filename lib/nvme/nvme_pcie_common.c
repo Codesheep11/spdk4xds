@@ -2088,6 +2088,7 @@ static int
 nvme_pcie_qpair_build_contig_hw_sgl_request(struct spdk_nvme_qpair *qpair, struct nvme_request *req,
 		struct nvme_tracker *tr, bool dword_aligned)
 {
+	struct nvme_pcie_qpair *pqpair = nvme_pcie_qpair(qpair);
 	uint8_t *virt_addr;
 	uint64_t phys_addr, mapping_length;
 	uint32_t length;
@@ -2130,6 +2131,14 @@ nvme_pcie_qpair_build_contig_hw_sgl_request(struct spdk_nvme_qpair *qpair, struc
 		length -= mapping_length;
 		virt_addr += mapping_length;
 
+		/* A long virtual span can cross several adjacent DMA mappings. Match
+		 * the scattered-payload path without wrapping the 32-bit SGL length. */
+		if (!pqpair->flags.disable_pcie_sgl_merge && nseg > 0 &&
+		    phys_addr == (sgl - 1)->address + (sgl - 1)->unkeyed.length &&
+		    mapping_length <= UINT32_MAX - (sgl - 1)->unkeyed.length) {
+			(sgl - 1)->unkeyed.length += mapping_length;
+			continue;
+		}
 		sgl->unkeyed.type = SPDK_NVME_SGL_TYPE_DATA_BLOCK;
 		sgl->unkeyed.length = mapping_length;
 		sgl->address = phys_addr;
@@ -2255,7 +2264,9 @@ nvme_pcie_qpair_build_hw_sgl_request(struct spdk_nvme_qpair *qpair, struct nvme_
 			virt_addr = (uint8_t *)virt_addr + length;
 
 			if (!pqpair->flags.disable_pcie_sgl_merge && nseg > 0 &&
-			    phys_addr == (*(sgl - 1)).address + (*(sgl - 1)).unkeyed.length) {
+			    phys_addr == (*(sgl - 1)).address + (*(sgl - 1)).unkeyed.length &&
+			    (sgl - 1)->unkeyed.type == SPDK_NVME_SGL_TYPE_DATA_BLOCK &&
+			    length <= UINT32_MAX - (sgl - 1)->unkeyed.length) {
 				/* extend previous entry */
 				(*(sgl - 1)).unkeyed.length += length;
 				continue;

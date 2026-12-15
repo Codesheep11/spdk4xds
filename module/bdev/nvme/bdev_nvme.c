@@ -31,6 +31,7 @@
 
 #include "spdk_internal/usdt.h"
 #include "spdk_internal/trace_defs.h"
+#include "xds_nvme_coalesce_cpu.h"
 
 #define CTRLR_STRING(nvme_ctrlr) \
 	(spdk_nvme_trtype_is_fabrics(nvme_ctrlr->active_path_id->trid.trtype) ? \
@@ -80,7 +81,13 @@
 
 static int bdev_nvme_config_json(struct spdk_json_write_ctx *w);
 
+struct xds_nvme_merge;
+static void xds_nvme_coalesce_init(struct nvme_bdev_channel *ch);
+static void xds_nvme_coalesce_fini(struct nvme_bdev_channel *ch);
+static void xds_nvme_coalesce_flush(struct nvme_bdev_channel *ch);
+
 struct nvme_bdev_io {
+	struct xds_nvme_merge *xds_merge;
 	/** array of iovecs to transfer. */
 	struct iovec *iovs;
 
@@ -1282,6 +1289,8 @@ _bdev_nvme_delete_io_path(struct nvme_bdev_channel *nbdev_ch, struct nvme_io_pat
 	struct nvme_ctrlr *nvme_ctrlr;
 	struct nvme_ns *nvme_ns;
 
+	/* Pending I/O must reach the driver before this path can be freed. */
+	xds_nvme_coalesce_flush(nbdev_ch);
 	nbdev = spdk_io_channel_get_io_device(spdk_io_channel_from_ctx(nbdev_ch));
 
 	nvme_qpair = io_path->qpair;
@@ -1355,6 +1364,7 @@ bdev_nvme_create_bdev_channel_cb(void *io_device, void *ctx_buf)
 	}
 	pthread_mutex_unlock(&nbdev->mutex);
 
+	xds_nvme_coalesce_init(nbdev_ch);
 	if (g_xds_nvme_stage_profile_enabled) {
 		nbdev_ch->xds_stage_profile = calloc(1, sizeof(*nbdev_ch->xds_stage_profile));
 		if (!nbdev_ch->xds_stage_profile ||
@@ -1398,6 +1408,7 @@ bdev_nvme_destroy_bdev_channel_cb(void *io_device, void *ctx_buf)
 	uint32_t i;
 	int rc;
 
+	xds_nvme_coalesce_fini(nbdev_ch);
 	bdev_nvme_abort_retry_ios(nbdev_ch);
 	_bdev_nvme_delete_io_paths(nbdev_ch);
 	if (!profile) {
@@ -3741,7 +3752,7 @@ exit:
 }
 
 static inline void
-_bdev_nvme_submit_request(struct nvme_bdev_channel *nbdev_ch, struct spdk_bdev_io *bdev_io)
+XDS_CPU_IMPL(_bdev_nvme_submit_request)(struct nvme_bdev_channel *nbdev_ch, struct spdk_bdev_io *bdev_io)
 {
 	struct nvme_bdev_io *nbdev_io = (struct nvme_bdev_io *)bdev_io->driver_ctx;
 	struct spdk_bdev *bdev = bdev_io->bdev;
@@ -3908,6 +3919,26 @@ _bdev_nvme_submit_request(struct nvme_bdev_channel *nbdev_ch, struct spdk_bdev_i
 	}
 }
 
+#ifdef XDS_COALESCE_CPU_PROFILE
+static void
+_bdev_nvme_submit_request(struct nvme_bdev_channel *ch, struct spdk_bdev_io *io)
+{
+	if (io->type != SPDK_BDEV_IO_TYPE_READ) {
+		_bdev_nvme_submit_request_cpu_impl(ch, io);
+		return;
+	}
+	struct xds_cpu_scope scope;
+	struct xds_cpu_scope *parent = g_xds_cpu_flush;
+	xds_cpu_pause(parent);
+	xds_cpu_begin(&scope, XDS_CPU_DRIVER);
+	_bdev_nvme_submit_request_cpu_impl(ch, io);
+	xds_cpu_end(&scope);
+	xds_cpu_resume(parent);
+}
+#endif
+
+#include "xds_nvme_coalesce.h"
+
 static void
 bdev_nvme_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_io)
 {
@@ -3950,7 +3981,10 @@ bdev_nvme_submit_request(struct spdk_io_channel *ch, struct spdk_bdev_io *bdev_i
 		nbdev_io->xds_stage_sample->path_done_tsc = spdk_get_ticks();
 	}
 
-	_bdev_nvme_submit_request(nbdev_ch, bdev_io);
+	if (!xds_nvme_coalesce_queue(nbdev_ch, bdev_io)) {
+		xds_nvme_coalesce_flush(nbdev_ch);
+		_bdev_nvme_submit_request(nbdev_ch, bdev_io);
+	}
 }
 
 static void
@@ -3964,6 +3998,7 @@ bdev_nvme_submit_request_initial(struct spdk_io_channel *ch, struct spdk_bdev_io
 	nbdev_io->submit_tsc = 0;
 	nbdev_io->retry_count = 0;
 	nbdev_io->xds_stage_sample = NULL;
+	nbdev_io->xds_merge = NULL;
 
 	bdev_nvme_submit_request(ch, bdev_io);
 }
@@ -8522,7 +8557,7 @@ bdev_nvme_no_pi_readv_done(void *ref, const struct spdk_nvme_cpl *cpl)
 }
 
 static void
-bdev_nvme_readv_done(void *ref, const struct spdk_nvme_cpl *cpl)
+XDS_CPU_IMPL(bdev_nvme_readv_done)(void *ref, const struct spdk_nvme_cpl *cpl)
 {
 	struct nvme_bdev_io *bio = ref;
 	struct spdk_bdev_io *bdev_io = spdk_bdev_io_from_ctx(bio);
@@ -8556,6 +8591,20 @@ bdev_nvme_readv_done(void *ref, const struct spdk_nvme_cpl *cpl)
 
 	bdev_nvme_io_complete_nvme_status(bio, cpl);
 }
+
+#ifdef XDS_COALESCE_CPU_PROFILE
+static void
+bdev_nvme_readv_done(void *ref, const struct spdk_nvme_cpl *cpl)
+{
+	struct xds_cpu_scope scope;
+	struct xds_cpu_scope *parent = g_xds_cpu_fanout;
+	xds_cpu_pause(parent);
+	xds_cpu_begin(&scope, XDS_CPU_COMPLETE);
+	bdev_nvme_readv_done_cpu_impl(ref, cpl);
+	xds_cpu_end(&scope);
+	xds_cpu_resume(parent);
+}
+#endif
 
 static void
 bdev_nvme_writev_done(void *ref, const struct spdk_nvme_cpl *cpl)
@@ -9440,6 +9489,8 @@ bdev_nvme_abort(struct nvme_bdev_channel *nbdev_ch, struct nvme_bdev_io *bio,
 {
 	struct nvme_io_path *io_path;
 	int rc = 0;
+	void *command_arg = bio_to_abort->xds_merge ?
+		(void *)bio_to_abort->xds_merge : (void *)bio_to_abort;
 
 	rc = bdev_nvme_abort_retry_io(nbdev_ch, bio_to_abort);
 	if (rc == 0) {
@@ -9451,13 +9502,13 @@ bdev_nvme_abort(struct nvme_bdev_channel *nbdev_ch, struct nvme_bdev_io *bio,
 	if (io_path != NULL) {
 		rc = spdk_nvme_ctrlr_cmd_abort_ext(io_path->qpair->ctrlr->ctrlr,
 						   io_path->qpair->qpair,
-						   bio_to_abort,
+						   command_arg,
 						   bdev_nvme_abort_done, bio);
 	} else {
 		STAILQ_FOREACH(io_path, &nbdev_ch->io_path_list, stailq) {
 			rc = spdk_nvme_ctrlr_cmd_abort_ext(io_path->qpair->ctrlr->ctrlr,
 							   NULL,
-							   bio_to_abort,
+							   command_arg,
 							   bdev_nvme_abort_done, bio);
 
 			if (rc != -ENOENT) {

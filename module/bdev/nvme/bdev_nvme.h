@@ -248,6 +248,7 @@ struct xds_nvme_stage_profile_channel {
 };
 
 struct nvme_bdev_channel {
+	struct xds_nvme_coalescer		*xds_coalescer;
 	struct nvme_io_path			*current_io_path;
 	enum spdk_bdev_nvme_multipath_policy	mp_policy;
 	enum spdk_bdev_nvme_multipath_selector	mp_selector;

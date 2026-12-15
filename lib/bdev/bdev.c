@@ -270,7 +270,15 @@ struct spdk_bdev_shared_resource {
 #define BDEV_CH_RESET_IN_PROGRESS	(1 << 0)
 #define BDEV_CH_QOS_ENABLED		(1 << 1)
 
+/* Optional read-only splitter diagnostics; disabled on the normal path. */
+static bool g_xds_split_profile;
+struct xds_split_profile {
+	uint64_t parents, parent_iovs, parent_bytes, waves, children, child_iovs;
+	uint64_t wave_bytes, first_wave_bytes, resume_barriers, submit_ticks;
+};
+
 struct spdk_bdev_channel {
+	struct xds_split_profile xds_split;
 	struct spdk_bdev	*bdev;
 
 	/* The channel for the underlying device */
@@ -2361,6 +2369,8 @@ spdk_bdev_initialize(spdk_bdev_init_cb cb_fn, void *cb_arg)
 	char mempool_name[32];
 
 	assert(cb_fn != NULL);
+	const char *split_profile = getenv("XDS_BDEV_SPLIT_PROFILE");
+	g_xds_split_profile = split_profile && strcmp(split_profile, "1") == 0;
 
 	g_init_cb_fn = cb_fn;
 	g_init_cb_arg = cb_arg;
@@ -3317,6 +3327,10 @@ _bdev_rw_split(void *_bdev_io)
 	uint32_t max_child_iovcnt = bdev->max_num_segments;
 	uint32_t max_size = bdev->max_rw_size;
 	void *md_buf = NULL;
+	struct xds_split_profile *profile = g_xds_split_profile &&
+		bdev_io->type == SPDK_BDEV_IO_TYPE_READ ? &bdev_io->internal.ch->xds_split : NULL;
+	uint64_t profile_start = profile ? spdk_get_ticks() : 0;
+	uint64_t wave_offset;
 	int rc;
 
 	blocklen = bdev_io_get_block_size(bdev_io);
@@ -3339,6 +3353,7 @@ _bdev_rw_split(void *_bdev_io)
 	remaining = bdev_io->internal.split.remaining_num_blocks;
 	current_offset = bdev_io->internal.split.current_offset_blocks;
 	parent_offset = bdev_io->u.bdev.offset_blocks;
+	wave_offset = current_offset;
 	parent_iov_offset = (current_offset - parent_offset) * blocklen;
 	parent_iovcnt = bdev_io->u.bdev.iovcnt;
 
@@ -3450,6 +3465,23 @@ _bdev_rw_split(void *_bdev_io)
 					  &current_offset, &remaining);
 		if (spdk_unlikely(rc)) {
 			return;
+		}
+		if (profile) {
+			profile->children++;
+			profile->child_iovs += iovcnt;
+		}
+	}
+	if (profile) {
+		profile->submit_ticks += spdk_get_ticks() - profile_start;
+		if (current_offset != wave_offset) {
+			profile->waves++;
+			profile->wave_bytes += (current_offset - wave_offset) * blocklen;
+			if (wave_offset == parent_offset) {
+				profile->parents++;
+				profile->parent_iovs += parent_iovcnt;
+				profile->parent_bytes += bdev_io->u.bdev.num_blocks * blocklen;
+				profile->first_wave_bytes += (current_offset - wave_offset) * blocklen;
+			}
 		}
 	}
 }
@@ -3620,6 +3652,8 @@ bdev_io_split_done(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
 	switch (parent_io->type) {
 	case SPDK_BDEV_IO_TYPE_READ:
 	case SPDK_BDEV_IO_TYPE_WRITE:
+		if (g_xds_split_profile && parent_io->type == SPDK_BDEV_IO_TYPE_READ)
+			parent_io->internal.ch->xds_split.resume_barriers++;
 		_bdev_rw_split(parent_io);
 		break;
 	case SPDK_BDEV_IO_TYPE_UNMAP:
@@ -4931,6 +4965,20 @@ static void
 bdev_channel_destroy(void *io_device, void *ctx_buf)
 {
 	struct spdk_bdev_channel *ch = ctx_buf;
+	if (g_xds_split_profile) {
+		struct xds_split_profile *p = &ch->xds_split;
+		SPDK_NOTICELOG("XDS_BDEV_SPLIT bdev=%s core=%u parents=%" PRIu64
+			" parent_iovs=%" PRIu64 " parent_bytes=%" PRIu64 " waves=%" PRIu64
+			" children=%" PRIu64 " child_iovs=%" PRIu64 " wave_bytes=%" PRIu64
+			" first_wave_bytes=%" PRIu64 " resume_barriers=%" PRIu64
+			" submit_ticks=%" PRIu64 " tick_rate=%" PRIu64
+			" max_num_segments=%u max_rw_size=%u optimal_boundary=%u split_boundary=%u\n",
+			ch->bdev->name, spdk_env_get_current_core(), p->parents, p->parent_iovs,
+			p->parent_bytes, p->waves, p->children, p->child_iovs, p->wave_bytes,
+			p->first_wave_bytes, p->resume_barriers, p->submit_ticks, spdk_get_ticks_hz(),
+			ch->bdev->max_num_segments, ch->bdev->max_rw_size,
+			ch->bdev->optimal_io_boundary, ch->bdev->split_on_optimal_io_boundary);
+	}
 
 	SPDK_DEBUGLOG(bdev, "Destroying channel %p for bdev %s on thread %p\n", ch, ch->bdev->name,
 		      spdk_get_thread());

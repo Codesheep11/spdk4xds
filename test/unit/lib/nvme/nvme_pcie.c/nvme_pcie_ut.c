@@ -31,6 +31,9 @@ DEFINE_STUB(nvme_ctrlr_proc_get_devhandle, struct spdk_pci_device *,
 	    (struct spdk_nvme_ctrlr *ctrlr), NULL);
 DEFINE_STUB(spdk_nvme_ctrlr_get_numa_id, int32_t, (struct spdk_nvme_ctrlr *ctrlr),
 	    SPDK_ENV_NUMA_ID_ANY);
+DEFINE_STUB(spdk_nvme_xds_translate, int,
+	    (const char *peer_bdf, const void *addr, uint64_t len,
+	     uint64_t *dma_addr, uint64_t *dma_len), -ENOTSUP);
 
 DEFINE_STUB(spdk_pci_device_unmap_bar, int, (struct spdk_pci_device *dev, uint32_t bar, void *addr),
 	    0);
@@ -420,21 +423,21 @@ test_shadow_doorbell_update(void)
 static void
 test_build_contig_hw_sgl_request(void)
 {
-	struct spdk_nvme_qpair qpair = {};
+	struct nvme_pcie_qpair pqpair = {};
 	struct nvme_request req = {};
 	struct nvme_tracker tr = {};
 	struct spdk_nvme_ctrlr ctrlr = {};
 	int rc;
 
 	ctrlr.trid.trtype = SPDK_NVME_TRANSPORT_PCIE;
-	qpair.ctrlr = &ctrlr;
+	pqpair.qpair.ctrlr = &ctrlr;
 	/* Test 1: Payload covered by a single mapping */
 	req.payload_size = 100;
 	req.payload = NVME_PAYLOAD_CONTIG((void *)0xbeef0, NULL);
 	g_vtophys_size = 100;
 	MOCK_SET(spdk_vtophys, 0xDEADBEEF);
 
-	rc = nvme_pcie_qpair_build_contig_hw_sgl_request(&qpair, &req, &tr, 0);
+	rc = nvme_pcie_qpair_build_contig_hw_sgl_request(&pqpair.qpair, &req, &tr, 0);
 	CU_ASSERT(rc == 0);
 	CU_ASSERT(req.cmd.dptr.sgl1.unkeyed.type == SPDK_NVME_SGL_TYPE_DATA_BLOCK);
 	CU_ASSERT(req.cmd.dptr.sgl1.address == 0xDEADBEEF);
@@ -442,19 +445,19 @@ test_build_contig_hw_sgl_request(void)
 
 	MOCK_CLEAR(spdk_vtophys);
 	g_vtophys_size = 0;
-	memset(&qpair, 0, sizeof(qpair));
+	memset(&pqpair, 0, sizeof(pqpair));
 	memset(&req, 0, sizeof(req));
 	memset(&tr, 0, sizeof(tr));
 
 	/* Test 2: Payload covered by a single mapping, but request is at an offset */
-	qpair.ctrlr = &ctrlr;
+	pqpair.qpair.ctrlr = &ctrlr;
 	req.payload_size = 100;
 	req.payload_offset = 50;
 	req.payload = NVME_PAYLOAD_CONTIG((void *)0xbeef0, NULL);
 	g_vtophys_size = 1000;
 	MOCK_SET(spdk_vtophys, 0xDEADBEEF);
 
-	rc = nvme_pcie_qpair_build_contig_hw_sgl_request(&qpair, &req, &tr, 0);
+	rc = nvme_pcie_qpair_build_contig_hw_sgl_request(&pqpair.qpair, &req, &tr, 0);
 	CU_ASSERT(rc == 0);
 	CU_ASSERT(req.cmd.dptr.sgl1.unkeyed.type == SPDK_NVME_SGL_TYPE_DATA_BLOCK);
 	CU_ASSERT(req.cmd.dptr.sgl1.address == 0xDEADBEEF);
@@ -462,19 +465,19 @@ test_build_contig_hw_sgl_request(void)
 
 	MOCK_CLEAR(spdk_vtophys);
 	g_vtophys_size = 0;
-	memset(&qpair, 0, sizeof(qpair));
+	memset(&pqpair, 0, sizeof(pqpair));
 	memset(&req, 0, sizeof(req));
 	memset(&tr, 0, sizeof(tr));
 
 	/* Test 3: Payload spans two mappings */
-	qpair.ctrlr = &ctrlr;
+	pqpair.qpair.ctrlr = &ctrlr;
 	req.payload_size = 100;
 	req.payload = NVME_PAYLOAD_CONTIG((void *)0xbeef0, NULL);
 	g_vtophys_size = 60;
 	tr.prp_sgl_bus_addr = 0xFF0FF;
 	MOCK_SET(spdk_vtophys, 0xDEADBEEF);
 
-	rc = nvme_pcie_qpair_build_contig_hw_sgl_request(&qpair, &req, &tr, 0);
+	rc = nvme_pcie_qpair_build_contig_hw_sgl_request(&pqpair.qpair, &req, &tr, 0);
 	CU_ASSERT(rc == 0);
 	CU_ASSERT(req.cmd.dptr.sgl1.unkeyed.type == SPDK_NVME_SGL_TYPE_LAST_SEGMENT);
 	CU_ASSERT(req.cmd.dptr.sgl1.address == tr.prp_sgl_bus_addr);
@@ -486,9 +489,24 @@ test_build_contig_hw_sgl_request(void)
 	CU_ASSERT(tr.u.sgl[1].unkeyed.length == 40);
 	CU_ASSERT(tr.u.sgl[1].address == 0xDEADBEEF);
 
+	/* Test 4: two peer mappings with adjacent DMA addresses compact to one. */
+	for (unsigned disabled = 0; disabled < 2; disabled++) {
+		pqpair.flags.disable_pcie_sgl_merge = disabled;
+		MOCK_ENQUEUE(spdk_vtophys, 0x100000);
+		MOCK_ENQUEUE(spdk_vtophys, 0x100000 + 60);
+		rc = nvme_pcie_qpair_build_contig_hw_sgl_request(&pqpair.qpair, &req, &tr, 0);
+		CU_ASSERT(rc == 0);
+		CU_ASSERT(req.cmd.dptr.sgl1.unkeyed.type == (disabled ?
+			SPDK_NVME_SGL_TYPE_LAST_SEGMENT : SPDK_NVME_SGL_TYPE_DATA_BLOCK));
+		if (!disabled) {
+			CU_ASSERT(req.cmd.dptr.sgl1.address == 0x100000);
+			CU_ASSERT(req.cmd.dptr.sgl1.unkeyed.length == 100);
+		}
+	}
+
 	MOCK_CLEAR(spdk_vtophys);
 	g_vtophys_size = 0;
-	memset(&qpair, 0, sizeof(qpair));
+	memset(&pqpair, 0, sizeof(pqpair));
 	memset(&req, 0, sizeof(req));
 	memset(&tr, 0, sizeof(tr));
 }
